@@ -19,7 +19,15 @@ from typing import Dict, List, Optional, Any
 logger = logging.getLogger(__name__)
 
 try:
-    from telegram import Update, Bot, Message, InlineKeyboardButton, InlineKeyboardMarkup
+    from telegram import (
+        Update,
+        Bot,
+        Message,
+        InlineKeyboardButton,
+        InlineKeyboardMarkup,
+        KeyboardButton,
+        ReplyKeyboardMarkup,
+    )
     try:
         from telegram import LinkPreviewOptions
     except ImportError:
@@ -42,6 +50,8 @@ except ImportError:
     Message = Any
     InlineKeyboardButton = Any
     InlineKeyboardMarkup = Any
+    KeyboardButton = Any
+    ReplyKeyboardMarkup = Any
     LinkPreviewOptions = None
     Application = Any
     CommandHandler = Any
@@ -108,6 +118,15 @@ class _InlineButtonView:
         self.callback_data = callback_data
 
 
+class _ReplyKeyboardView:
+    """Tiny test-friendly reply keyboard stand-in used when Telegram is mocked."""
+
+    def __init__(self, keyboard, resize_keyboard: bool = True, is_persistent: bool = True):
+        self.keyboard = keyboard
+        self.resize_keyboard = resize_keyboard
+        self.is_persistent = is_persistent
+
+
 def _inline_button(text: str, callback_data: str):
     """Build InlineKeyboardButton and keep fields inspectable under test mocks."""
     button = InlineKeyboardButton(text, callback_data=callback_data)
@@ -129,6 +148,28 @@ def _inline_markup(rows):
     except Exception:
         pass
     return markup
+
+
+def _reply_keyboard_button(text: str):
+    button = KeyboardButton(text)
+    if "unittest.mock" in str(type(KeyboardButton)) or "unittest.mock" in str(type(button)):
+        return _InlineButtonView(text, "")
+    try:
+        setattr(button, "text", text)
+    except Exception:
+        pass
+    return button
+
+
+def _reply_keyboard_markup(rows):
+    if "unittest.mock" in str(type(ReplyKeyboardMarkup)):
+        return _ReplyKeyboardView(rows, resize_keyboard=True, is_persistent=True)
+    kwargs = {"resize_keyboard": True}
+    try:
+        return ReplyKeyboardMarkup(rows, resize_keyboard=True, is_persistent=True)
+    except TypeError:
+        # Older python-telegram-bot versions may not expose is_persistent.
+        return ReplyKeyboardMarkup(rows, **kwargs)
 
 
 def _short_enot_label(item: Dict[str, Any]) -> str:
@@ -1093,7 +1134,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                 **self._link_preview_kwargs(),
                             }
                             if self._is_enot_picker_enabled() and i == 0:
-                                send_kwargs["reply_markup"] = self._enot_root_markup()
+                                send_kwargs["reply_markup"] = self._enot_reply_markup()
                             msg = await self._bot.send_message(**send_kwargs)
                         except Exception as md_error:
                             # Markdown parsing failed, try plain text
@@ -1109,7 +1150,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                     **self._link_preview_kwargs(),
                                 }
                                 if self._is_enot_picker_enabled() and i == 0:
-                                    plain_kwargs["reply_markup"] = self._enot_root_markup()
+                                    plain_kwargs["reply_markup"] = self._enot_reply_markup()
                                 msg = await self._bot.send_message(**plain_kwargs)
                             else:
                                 raise
@@ -1499,8 +1540,36 @@ class TelegramAdapter(BasePlatformAdapter):
         rows.append([_inline_button("✗ Cancel", callback_data="enot:x")])
         return _inline_markup(rows)
 
-    def _enot_root_markup(self):
-        return _inline_markup([[_inline_button("ENOT", callback_data="enot:root")]])
+    @staticmethod
+    def _is_enot_trigger_text(text: str) -> bool:
+        return (text or "").strip().casefold() in {"enot", "енот"}
+
+    def _enot_reply_markup(self):
+        return _reply_keyboard_markup([[_reply_keyboard_button("ENOT")]])
+
+    async def send_enot_picker(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        """Open the ENOT picker from the persistent reply keyboard."""
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            collections = self._enot_api("collections.list", {"limit": 100, "offset": 0}).get("data", [])
+            msg = await self._bot.send_message(
+                chat_id=int(chat_id),
+                text="Select ENOT project:",
+                reply_markup=self._build_enot_keyboard(collections, "collection"),
+                message_thread_id=self._message_thread_id_for_send(self._metadata_thread_id(metadata)),
+                **self._link_preview_kwargs(),
+            )
+            # Keep callback flow identical to the old inline root button.
+            self._enot_picker_state[str(chat_id)] = {"collections": collections}
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as exc:
+            logger.warning("[%s] send_enot_picker failed: %s", self.name, exc)
+            try:
+                await self._bot.send_message(chat_id=int(chat_id), text=f"ENOT error: {exc}")
+            except Exception:
+                pass
+            return SendResult(success=False, error=str(exc))
 
     def _enot_api(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Call the Yonote/ENOT RPC API using the profile environment."""
@@ -2669,6 +2738,13 @@ class TelegramAdapter(BasePlatformAdapter):
             return
 
         event = self._build_message_event(update.message, MessageType.TEXT, update_id=update.update_id)
+        if self._is_enot_picker_enabled() and self._is_enot_trigger_text(update.message.text):
+            metadata: Dict[str, Any] = {}
+            thread_id = getattr(event.source, "thread_id", None)
+            if thread_id:
+                metadata["thread_id"] = thread_id
+            await self.send_enot_picker(str(event.source.chat_id), metadata=metadata)
+            return
         event.text = self._clean_bot_trigger_text(event.text)
         self._enqueue_text_event(event)
     

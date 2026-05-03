@@ -25,6 +25,8 @@ def _ensure_telegram_mock():
     mod.constants.ChatType.GROUP = "group"
     mod.constants.ChatType.SUPERGROUP = "supergroup"
     mod.constants.ChatType.CHANNEL = "channel"
+    mod.ReplyKeyboardMarkup = MagicMock()
+    mod.KeyboardButton = MagicMock()
     mod.error.NetworkError = type("NetworkError", (OSError,), {})
     mod.error.TimedOut = type("TimedOut", (OSError,), {})
     mod.error.BadRequest = type("BadRequest", (Exception,), {})
@@ -50,7 +52,7 @@ def _make_adapter(extra=None):
 
 class TestTelegramEnotPicker:
     @pytest.mark.asyncio
-    async def test_sends_enot_button_for_hefest_profile(self):
+    async def test_sends_persistent_enot_reply_keyboard_for_hefest_profile(self):
         adapter = _make_adapter()
         mock_msg = MagicMock()
         mock_msg.message_id = 42
@@ -63,11 +65,12 @@ class TestTelegramEnotPicker:
         kwargs = adapter._bot.send_message.call_args[1]
         markup = kwargs["reply_markup"]
         assert markup is not None
-        assert markup.inline_keyboard[0][0].text == "ENOT"
-        assert markup.inline_keyboard[0][0].callback_data == "enot:root"
+        assert markup.keyboard[0][0].text == "ENOT"
+        assert markup.resize_keyboard is True
+        assert markup.is_persistent is True
 
     @pytest.mark.asyncio
-    async def test_does_not_send_enot_button_for_other_profiles(self):
+    async def test_does_not_send_enot_reply_keyboard_for_other_profiles(self):
         adapter = _make_adapter()
         mock_msg = MagicMock()
         mock_msg.message_id = 42
@@ -79,6 +82,30 @@ class TestTelegramEnotPicker:
         assert result.success is True
         kwargs = adapter._bot.send_message.call_args[1]
         assert "reply_markup" not in kwargs or kwargs["reply_markup"] is None
+
+    @pytest.mark.asyncio
+    async def test_enot_reply_keyboard_message_opens_picker_and_skips_agent(self):
+        adapter = _make_adapter()
+        adapter._enqueue_text_event = MagicMock()
+        adapter.send_enot_picker = AsyncMock()
+        message = MagicMock()
+        message.text = "ENOT"
+        update = MagicMock()
+        update.message = message
+        update.update_id = 100
+
+        with patch("gateway.platforms.telegram._active_profile_name", return_value="hefest"), \
+             patch.object(adapter, "_should_process_message", return_value=True), \
+             patch.object(adapter, "_build_message_event") as build_event:
+            event = MagicMock()
+            event.source.chat_id = "12345"
+            event.source.thread_id = None
+            build_event.return_value = event
+
+            await adapter._handle_text_message(update, MagicMock())
+
+        adapter.send_enot_picker.assert_called_once_with("12345", metadata={})
+        adapter._enqueue_text_event.assert_not_called()
 
     def test_builds_project_keyboard_from_collections(self):
         adapter = _make_adapter()
