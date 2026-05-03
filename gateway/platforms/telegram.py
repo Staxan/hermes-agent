@@ -27,6 +27,7 @@ try:
         InlineKeyboardMarkup,
         KeyboardButton,
         ReplyKeyboardMarkup,
+        ReplyKeyboardRemove,
     )
     try:
         from telegram import LinkPreviewOptions
@@ -52,6 +53,7 @@ except ImportError:
     InlineKeyboardMarkup = Any
     KeyboardButton = Any
     ReplyKeyboardMarkup = Any
+    ReplyKeyboardRemove = Any
     LinkPreviewOptions = None
     Application = Any
     CommandHandler = Any
@@ -127,6 +129,12 @@ class _ReplyKeyboardView:
         self.is_persistent = is_persistent
 
 
+class _ReplyKeyboardRemoveView:
+    """Tiny test-friendly keyboard remover stand-in used when Telegram is mocked."""
+
+    remove_keyboard = True
+
+
 def _inline_button(text: str, callback_data: str):
     """Build InlineKeyboardButton and keep fields inspectable under test mocks."""
     button = InlineKeyboardButton(text, callback_data=callback_data)
@@ -170,6 +178,12 @@ def _reply_keyboard_markup(rows):
     except TypeError:
         # Older python-telegram-bot versions may not expose is_persistent.
         return ReplyKeyboardMarkup(rows, **kwargs)
+
+
+def _reply_keyboard_remove():
+    if "unittest.mock" in str(type(ReplyKeyboardRemove)):
+        return _ReplyKeyboardRemoveView()
+    return ReplyKeyboardRemove()
 
 
 def _short_enot_label(item: Dict[str, Any]) -> str:
@@ -1544,8 +1558,57 @@ class TelegramAdapter(BasePlatformAdapter):
     def _is_enot_trigger_text(text: str) -> bool:
         return (text or "").strip().casefold() in {"enot", "енот"}
 
+    @staticmethod
+    def _is_hide_enot_keyboard_text(text: str) -> bool:
+        return (text or "").strip().casefold() in {"⌨️ скрыть", "скрыть", "hide"}
+
+    @staticmethod
+    def _is_show_enot_keyboard_command(text: str) -> bool:
+        command = (text or "").strip().split(maxsplit=1)[0].lower()
+        return command.split("@", 1)[0] == "/enot_keyboard"
+
     def _enot_reply_markup(self):
-        return _reply_keyboard_markup([[_reply_keyboard_button("ENOT")]])
+        return _reply_keyboard_markup([
+            [_reply_keyboard_button("ENOT")],
+            [_reply_keyboard_button("⌨️ Скрыть")],
+        ])
+
+    async def _send_keyboard_toggle_message(
+        self,
+        chat_id: str,
+        text: str,
+        reply_markup,
+        metadata: Optional[Dict[str, Any]] = None,
+    ) -> SendResult:
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        try:
+            msg = await self._bot.send_message(
+                chat_id=int(chat_id),
+                text=text,
+                reply_markup=reply_markup,
+                message_thread_id=self._message_thread_id_for_send(self._metadata_thread_id(metadata)),
+                **self._link_preview_kwargs(),
+            )
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as exc:
+            return SendResult(success=False, error=str(exc))
+
+    async def hide_enot_keyboard(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        return await self._send_keyboard_toggle_message(
+            chat_id,
+            "Клавиатура ENOT скрыта. Чтобы вернуть её, напиши /enot_keyboard.",
+            _reply_keyboard_remove(),
+            metadata,
+        )
+
+    async def show_enot_keyboard(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        return await self._send_keyboard_toggle_message(
+            chat_id,
+            "Клавиатура ENOT включена.",
+            self._enot_reply_markup(),
+            metadata,
+        )
 
     async def send_enot_picker(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         """Open the ENOT picker from the persistent reply keyboard."""
@@ -2738,13 +2801,17 @@ class TelegramAdapter(BasePlatformAdapter):
             return
 
         event = self._build_message_event(update.message, MessageType.TEXT, update_id=update.update_id)
-        if self._is_enot_picker_enabled() and self._is_enot_trigger_text(update.message.text):
+        if self._is_enot_picker_enabled():
             metadata: Dict[str, Any] = {}
             thread_id = getattr(event.source, "thread_id", None)
             if thread_id:
                 metadata["thread_id"] = thread_id
-            await self.send_enot_picker(str(event.source.chat_id), metadata=metadata)
-            return
+            if self._is_enot_trigger_text(update.message.text):
+                await self.send_enot_picker(str(event.source.chat_id), metadata=metadata)
+                return
+            if self._is_hide_enot_keyboard_text(update.message.text):
+                await self.hide_enot_keyboard(str(event.source.chat_id), metadata=metadata)
+                return
         event.text = self._clean_bot_trigger_text(event.text)
         self._enqueue_text_event(event)
     
@@ -2756,6 +2823,13 @@ class TelegramAdapter(BasePlatformAdapter):
             return
         
         event = self._build_message_event(update.message, MessageType.COMMAND, update_id=update.update_id)
+        if self._is_enot_picker_enabled() and self._is_show_enot_keyboard_command(update.message.text):
+            metadata: Dict[str, Any] = {}
+            thread_id = getattr(event.source, "thread_id", None)
+            if thread_id:
+                metadata["thread_id"] = thread_id
+            await self.show_enot_keyboard(str(event.source.chat_id), metadata=metadata)
+            return
         await self.handle_message(event)
     
     async def _handle_location_message(self, update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
