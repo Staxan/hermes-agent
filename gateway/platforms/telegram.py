@@ -1512,14 +1512,15 @@ class TelegramAdapter(BasePlatformAdapter):
     _MODEL_PAGE_SIZE = 8
 
     def _is_enot_picker_enabled(self) -> bool:
-        """Return whether the ENOT picker button should be shown.
+        """Return whether the ENOT buttons should be shown.
 
-        This is intentionally limited to the hefest profile for the pilot.
+        ENOT buttons are now a shared Telegram gateway feature for all Hermes
+        profiles. Profiles can opt out with extra.enot_picker_enabled=false.
         """
         enabled = self.config.extra.get("enot_picker_enabled") if getattr(self.config, "extra", None) else None
         if enabled is not None:
-            return self._coerce_bool_extra("enot_picker_enabled", False)
-        return _active_profile_name() == "hefest" or "profiles/hefest" in str(_Path(os.getenv("HERMES_HOME", "")))
+            return self._coerce_bool_extra("enot_picker_enabled", True)
+        return True
 
     def _build_enot_keyboard(self, items: list, level: str):
         """Build an ENOT picker keyboard for collections/documents."""

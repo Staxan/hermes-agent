@@ -52,13 +52,13 @@ def _make_adapter(extra=None):
 
 class TestTelegramEnotPicker:
     @pytest.mark.asyncio
-    async def test_sends_collapsible_enot_reply_keyboard_for_hefest_profile(self):
+    async def test_sends_collapsible_enot_reply_keyboard_for_all_profiles_by_default(self):
         adapter = _make_adapter()
         mock_msg = MagicMock()
         mock_msg.message_id = 42
         adapter._bot.send_message = AsyncMock(return_value=mock_msg)
 
-        with patch("gateway.platforms.telegram._active_profile_name", return_value="hefest"):
+        with patch("gateway.platforms.telegram._active_profile_name", return_value="default"):
             result = await adapter.send("12345", "Готов к работе")
 
         assert result.success is True
@@ -72,13 +72,13 @@ class TestTelegramEnotPicker:
         assert getattr(markup, "is_persistent", False) is False
 
     @pytest.mark.asyncio
-    async def test_does_not_send_enot_reply_keyboard_for_other_profiles(self):
-        adapter = _make_adapter()
+    async def test_can_disable_enot_reply_keyboard_with_config_extra(self):
+        adapter = _make_adapter(extra={"enot_picker_enabled": False})
         mock_msg = MagicMock()
         mock_msg.message_id = 42
         adapter._bot.send_message = AsyncMock(return_value=mock_msg)
 
-        with patch("gateway.platforms.telegram._active_profile_name", return_value="default"):
+        with patch("gateway.platforms.telegram._active_profile_name", return_value="hefest"):
             result = await adapter.send("12345", "Готов к работе")
 
         assert result.success is True
