@@ -346,6 +346,8 @@ class TelegramAdapter(BasePlatformAdapter):
         self._approval_state: Dict[int, str] = {}
         # ENOT picker state per chat. Pilot feature for the hefest profile.
         self._enot_picker_state: Dict[str, dict] = {}
+        # Last bot text per chat, used by the ENOT export pilot button.
+        self._last_sent_text_by_chat: Dict[str, str] = {}
 
     @staticmethod
     def _is_callback_user_authorized(user_id: str) -> bool:
@@ -1093,6 +1095,8 @@ class TelegramAdapter(BasePlatformAdapter):
                 ]
             
             message_ids = []
+            if self._is_enot_picker_enabled():
+                self._last_sent_text_by_chat[str(chat_id)] = content.strip()
             thread_id = self._metadata_thread_id(metadata)
             
             try:
@@ -1521,6 +1525,7 @@ class TelegramAdapter(BasePlatformAdapter):
         """Build an ENOT picker keyboard for collections/documents."""
         prefix_by_level = {
             "collection": "enot:c:",
+            "new_collection": "enot:nc:",
             "folder": "enot:f:",
             "document": "enot:d:",
         }
@@ -1530,17 +1535,39 @@ class TelegramAdapter(BasePlatformAdapter):
             for i, item in enumerate(items[:20])
         ]
         rows = [[button] for button in buttons]
-        if level != "collection":
+        if level not in ("collection", "new_collection"):
             rows.append([_inline_button("◀ Back", callback_data="enot:root")])
         rows.append([_inline_button("✗ Cancel", callback_data="enot:x")])
         return _inline_markup(rows)
 
+    def _build_enot_send_mode_keyboard(self):
+        """Build mode menu for exporting the last bot message to ENOT."""
+        return _inline_markup([
+            [_inline_button("➕ Новый документ", callback_data="enot:send:new")],
+            [_inline_button("⬇️ Добавить в документ", callback_data="enot:send:append")],
+            [_inline_button("✗ Cancel", callback_data="enot:x")],
+        ])
+
     @staticmethod
-    def _is_enot_trigger_text(text: str) -> bool:
-        return (text or "").strip().casefold() in {"enot", "енот"}
+    def _normalize_enot_button_text(text: str) -> str:
+        text = (text or "").strip().casefold()
+        # Telegram may split emoji variation selectors differently; remove them
+        # for stable matching while keeping labels visually distinct.
+        return text.replace("\ufe0f", "")
+
+    @classmethod
+    def _is_enot_attach_trigger_text(cls, text: str) -> bool:
+        return cls._normalize_enot_button_text(text) in {"📎 enot", "📎 енот", "enot", "енот"}
+
+    @classmethod
+    def _is_enot_export_trigger_text(cls, text: str) -> bool:
+        return cls._normalize_enot_button_text(text) in {"⏏ enot", "⏏ енот"}
 
     def _enot_reply_markup(self):
-        return _reply_keyboard_markup([[_reply_keyboard_button("ENOT")]])
+        return _reply_keyboard_markup([[
+            _reply_keyboard_button("📎 ENOT"),
+            _reply_keyboard_button("⏏️ ENOT"),
+        ]])
 
     async def send_enot_picker(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
         """Open the ENOT picker from the persistent reply keyboard."""
@@ -1565,6 +1592,45 @@ class TelegramAdapter(BasePlatformAdapter):
             except Exception:
                 pass
             return SendResult(success=False, error=str(exc))
+
+    async def send_last_message_to_enot(self, chat_id: str, metadata: Optional[Dict[str, Any]] = None) -> SendResult:
+        """Open the export mode menu for the last bot message in this chat."""
+        if not self._bot:
+            return SendResult(success=False, error="Not connected")
+        content = self._last_sent_text_by_chat.get(str(chat_id), "").strip()
+        if not content:
+            await self._bot.send_message(
+                chat_id=int(chat_id),
+                text="Нет последнего сообщения для отправки в ENOT.",
+                message_thread_id=self._message_thread_id_for_send(self._metadata_thread_id(metadata)),
+                **self._link_preview_kwargs(),
+            )
+            return SendResult(success=False, error="No last message")
+        try:
+            self._enot_picker_state[str(chat_id)] = {"export_text": content}
+            msg = await self._bot.send_message(
+                chat_id=int(chat_id),
+                text="Куда отправить в ENOT?",
+                reply_markup=self._build_enot_send_mode_keyboard(),
+                message_thread_id=self._message_thread_id_for_send(self._metadata_thread_id(metadata)),
+                **self._link_preview_kwargs(),
+            )
+            return SendResult(success=True, message_id=str(msg.message_id))
+        except Exception as exc:
+            logger.warning("[%s] send_last_message_to_enot failed: %s", self.name, exc)
+            return SendResult(success=False, error=str(exc))
+
+    @staticmethod
+    def _enot_export_append_text(content: str) -> str:
+        from datetime import datetime
+        stamp = datetime.now().strftime("%Y-%m-%d %H:%M")
+        return f"\n\n---\n\n## Сессия от {stamp}\n\n{content.strip()}"
+
+    @staticmethod
+    def _enot_export_title(content: str) -> str:
+        first = (content.strip().splitlines() or ["Сообщение из Telegram"])[0]
+        first = first.strip("# *` ") or "Сообщение из Telegram"
+        return first[:80]
 
     def _enot_api(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
         """Call the Yonote/ENOT RPC API using the profile environment."""
@@ -1629,6 +1695,34 @@ class TelegramAdapter(BasePlatformAdapter):
             await query.answer()
             return
 
+        if data in {"enot:send:new", "enot:send:append"}:
+            state = self._enot_picker_state.setdefault(chat_id, {})
+            if not state.get("export_text"):
+                await query.answer(text="No ENOT export text.")
+                return
+            export_mode = "new" if data.endswith(":new") else "append"
+            state["export_mode"] = export_mode
+            try:
+                response = self._enot_api("collections.list", {"limit": 100, "offset": 0})
+                collections = response.get("data", [])
+            except Exception as exc:
+                await query.answer(text="ENOT error")
+                await query.edit_message_text(text=f"ENOT error: {exc}", reply_markup=None)
+                return
+            state["collections"] = collections
+            if export_mode == "new":
+                await query.edit_message_text(
+                    text="Выбери проект для нового документа:",
+                    reply_markup=self._build_enot_keyboard(collections, "new_collection"),
+                )
+            else:
+                await query.edit_message_text(
+                    text="Выбери проект с документом для добавления:",
+                    reply_markup=self._build_enot_keyboard(collections, "collection"),
+                )
+            await query.answer()
+            return
+
         parts = data.split(":", 2)
         if len(parts) != 3:
             await query.answer(text="Invalid ENOT selection.")
@@ -1660,11 +1754,52 @@ class TelegramAdapter(BasePlatformAdapter):
                 await query.edit_message_text(text=f"ENOT error: {exc}", reply_markup=None)
                 return
             state["documents"] = documents
+            text = (
+                f"Выбери документ для добавления в {_short_enot_label(collection)}:"
+                if state.get("export_mode") == "append"
+                else f"Select ENOT document in {_short_enot_label(collection)}:"
+            )
             await query.edit_message_text(
-                text=f"Select ENOT document in {_short_enot_label(collection)}:",
+                text=text,
                 reply_markup=self._build_enot_keyboard(documents, "document"),
             )
             await query.answer()
+            return
+
+        if kind == "nc":
+            collections = state.get("collections", [])
+            if idx < 0 or idx >= len(collections):
+                await query.answer(text="Project not found.")
+                return
+            content = state.get("export_text", "").strip()
+            if not content:
+                await query.answer(text="No ENOT export text.")
+                return
+            collection = collections[idx]
+            try:
+                doc = self._enot_api("documents.create", {
+                    "title": self._enot_export_title(content),
+                    "collectionId": collection.get("id"),
+                    "text": content,
+                    "publish": True,
+                }).get("data", {})
+            except Exception as exc:
+                await query.answer(text="ENOT error")
+                await query.edit_message_text(text=f"ENOT error: {exc}", reply_markup=None)
+                return
+            url = _enot_doc_url(doc)
+            await query.edit_message_text(
+                text=f"Создал ENOT документ: {_short_enot_label(doc)}",
+                reply_markup=None,
+            )
+            if self._bot:
+                await self._bot.send_message(
+                    chat_id=int(chat_id),
+                    text=f"Отправил в ENOT:\n{url}",
+                    **self._link_preview_kwargs(),
+                )
+            self._enot_picker_state.pop(chat_id, None)
+            await query.answer(text="ENOT document created")
             return
 
         if kind == "d":
@@ -1674,6 +1809,35 @@ class TelegramAdapter(BasePlatformAdapter):
                 return
             doc = documents[idx]
             url = _enot_doc_url(doc)
+            if state.get("export_mode") == "append":
+                content = state.get("export_text", "").strip()
+                if not content:
+                    await query.answer(text="No ENOT export text.")
+                    return
+                try:
+                    self._enot_api("documents.update", {
+                        "id": doc.get("id") or doc.get("urlId"),
+                        "text": self._enot_export_append_text(content),
+                        "append": True,
+                        "publish": True,
+                    })
+                except Exception as exc:
+                    await query.answer(text="ENOT error")
+                    await query.edit_message_text(text=f"ENOT error: {exc}", reply_markup=None)
+                    return
+                await query.edit_message_text(
+                    text=f"Добавил в ENOT документ: {_short_enot_label(doc)}",
+                    reply_markup=None,
+                )
+                if self._bot:
+                    await self._bot.send_message(
+                        chat_id=int(chat_id),
+                        text=f"Добавил в ENOT:\n{url}",
+                        **self._link_preview_kwargs(),
+                    )
+                self._enot_picker_state.pop(chat_id, None)
+                await query.answer(text="ENOT document updated")
+                return
             await query.edit_message_text(
                 text=f"Attached ENOT document: {_short_enot_label(doc)}",
                 reply_markup=None,
@@ -2733,13 +2897,17 @@ class TelegramAdapter(BasePlatformAdapter):
             return
 
         event = self._build_message_event(update.message, MessageType.TEXT, update_id=update.update_id)
-        if self._is_enot_picker_enabled() and self._is_enot_trigger_text(update.message.text):
+        if self._is_enot_picker_enabled():
             metadata: Dict[str, Any] = {}
             thread_id = getattr(event.source, "thread_id", None)
             if thread_id:
                 metadata["thread_id"] = thread_id
-            await self.send_enot_picker(str(event.source.chat_id), metadata=metadata)
-            return
+            if self._is_enot_attach_trigger_text(update.message.text):
+                await self.send_enot_picker(str(event.source.chat_id), metadata=metadata)
+                return
+            if self._is_enot_export_trigger_text(update.message.text):
+                await self.send_last_message_to_enot(str(event.source.chat_id), metadata=metadata)
+                return
         event.text = self._clean_bot_trigger_text(event.text)
         self._enqueue_text_event(event)
     
