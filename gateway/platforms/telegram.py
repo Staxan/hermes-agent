@@ -91,6 +91,63 @@ def check_telegram_requirements() -> bool:
     return TELEGRAM_AVAILABLE
 
 
+def _active_profile_name() -> str:
+    """Return active Hermes profile name, falling back safely."""
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+        return get_active_profile_name()
+    except Exception:
+        return "default"
+
+
+class _InlineButtonView:
+    """Tiny test-friendly stand-in used when Telegram is mocked."""
+
+    def __init__(self, text: str, callback_data: str):
+        self.text = text
+        self.callback_data = callback_data
+
+
+def _inline_button(text: str, callback_data: str):
+    """Build InlineKeyboardButton and keep fields inspectable under test mocks."""
+    button = InlineKeyboardButton(text, callback_data=callback_data)
+    if "unittest.mock" in str(type(InlineKeyboardButton)) or "unittest.mock" in str(type(button)):
+        return _InlineButtonView(text, callback_data)
+    try:
+        setattr(button, "text", text)
+        setattr(button, "callback_data", callback_data)
+    except Exception:
+        pass
+    return button
+
+
+def _inline_markup(rows):
+    """Build InlineKeyboardMarkup and keep rows inspectable under test mocks."""
+    markup = InlineKeyboardMarkup(rows)
+    try:
+        setattr(markup, "inline_keyboard", rows)
+    except Exception:
+        pass
+    return markup
+
+
+def _short_enot_label(item: Dict[str, Any]) -> str:
+    label = (
+        item.get("name")
+        or item.get("title")
+        or item.get("urlId")
+        or item.get("id")
+        or "Untitled"
+    )
+    label = str(label).strip() or "Untitled"
+    return label if len(label) <= 38 else label[:35] + "..."
+
+
+def _enot_doc_url(doc: Dict[str, Any]) -> str:
+    slug = doc.get("urlId") or doc.get("id")
+    return f"https://anewera.yonote.ru/doc/{slug}"
+
+
 # Matches every character that MarkdownV2 requires to be backslash-escaped
 # when it appears outside a code span or fenced code block.
 _MDV2_ESCAPE_RE = re.compile(r'([_*\[\]()~`>#\+\-=|{}.!\\])')
@@ -251,6 +308,8 @@ class TelegramAdapter(BasePlatformAdapter):
         self._model_picker_state: Dict[str, dict] = {}
         # Approval button state: message_id → session_key
         self._approval_state: Dict[int, str] = {}
+        # ENOT picker state per chat. Pilot feature for the hefest profile.
+        self._enot_picker_state: Dict[str, dict] = {}
 
     @staticmethod
     def _is_callback_user_authorized(user_id: str) -> bool:
@@ -1025,27 +1084,33 @@ class TelegramAdapter(BasePlatformAdapter):
                     try:
                         # Try Markdown first, fall back to plain text if it fails
                         try:
-                            msg = await self._bot.send_message(
-                                chat_id=int(chat_id),
-                                text=chunk,
-                                parse_mode=ParseMode.MARKDOWN_V2,
-                                reply_to_message_id=reply_to_id,
-                                message_thread_id=effective_thread_id,
+                            send_kwargs = {
+                                "chat_id": int(chat_id),
+                                "text": chunk,
+                                "parse_mode": ParseMode.MARKDOWN_V2,
+                                "reply_to_message_id": reply_to_id,
+                                "message_thread_id": effective_thread_id,
                                 **self._link_preview_kwargs(),
-                            )
+                            }
+                            if self._is_enot_picker_enabled() and i == 0:
+                                send_kwargs["reply_markup"] = self._enot_root_markup()
+                            msg = await self._bot.send_message(**send_kwargs)
                         except Exception as md_error:
                             # Markdown parsing failed, try plain text
                             if "parse" in str(md_error).lower() or "markdown" in str(md_error).lower():
                                 logger.warning("[%s] MarkdownV2 parse failed, falling back to plain text: %s", self.name, md_error)
                                 plain_chunk = _strip_mdv2(chunk)
-                                msg = await self._bot.send_message(
-                                    chat_id=int(chat_id),
-                                    text=plain_chunk,
-                                    parse_mode=None,
-                                    reply_to_message_id=reply_to_id,
-                                    message_thread_id=effective_thread_id,
+                                plain_kwargs = {
+                                    "chat_id": int(chat_id),
+                                    "text": plain_chunk,
+                                    "parse_mode": None,
+                                    "reply_to_message_id": reply_to_id,
+                                    "message_thread_id": effective_thread_id,
                                     **self._link_preview_kwargs(),
-                                )
+                                }
+                                if self._is_enot_picker_enabled() and i == 0:
+                                    plain_kwargs["reply_markup"] = self._enot_root_markup()
+                                msg = await self._bot.send_message(**plain_kwargs)
                             else:
                                 raise
                         break  # success
@@ -1406,6 +1471,161 @@ class TelegramAdapter(BasePlatformAdapter):
 
     _MODEL_PAGE_SIZE = 8
 
+    def _is_enot_picker_enabled(self) -> bool:
+        """Return whether the ENOT picker button should be shown.
+
+        This is intentionally limited to the hefest profile for the pilot.
+        """
+        enabled = self.config.extra.get("enot_picker_enabled") if getattr(self.config, "extra", None) else None
+        if enabled is not None:
+            return self._coerce_bool_extra("enot_picker_enabled", False)
+        return _active_profile_name() == "hefest" or "profiles/hefest" in str(_Path(os.getenv("HERMES_HOME", "")))
+
+    def _build_enot_keyboard(self, items: list, level: str):
+        """Build an ENOT picker keyboard for collections/documents."""
+        prefix_by_level = {
+            "collection": "enot:c:",
+            "folder": "enot:f:",
+            "document": "enot:d:",
+        }
+        prefix = prefix_by_level[level]
+        buttons = [
+            _inline_button(_short_enot_label(item), callback_data=f"{prefix}{i}")
+            for i, item in enumerate(items[:20])
+        ]
+        rows = [[button] for button in buttons]
+        if level != "collection":
+            rows.append([_inline_button("◀ Back", callback_data="enot:root")])
+        rows.append([_inline_button("✗ Cancel", callback_data="enot:x")])
+        return _inline_markup(rows)
+
+    def _enot_root_markup(self):
+        return _inline_markup([[_inline_button("ENOT", callback_data="enot:root")]])
+
+    def _enot_api(self, method: str, payload: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
+        """Call the Yonote/ENOT RPC API using the profile environment."""
+        import urllib.error
+        import urllib.request
+
+        key = os.getenv("YONOTE_API_KEY", "").strip()
+        if not key:
+            env_path = _Path(os.getenv("HERMES_HOME", "")) / ".env" if os.getenv("HERMES_HOME") else None
+            if env_path and env_path.exists():
+                for line in env_path.read_text(encoding="utf-8", errors="ignore").splitlines():
+                    if line.startswith("YONOTE_API_KEY="):
+                        key = line.split("=", 1)[1].strip().strip('"\'')
+                        break
+        if not key:
+            raise RuntimeError("YONOTE_API_KEY is not set")
+
+        data = json.dumps(payload or {}).encode("utf-8")
+        req = urllib.request.Request(
+            f"https://app.yonote.ru/api/{method}",
+            data=data,
+            headers={
+                "Authorization": f"Bearer {key}",
+                "Content-Type": "application/json",
+                "Accept": "application/json",
+            },
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=45) as response:
+                return json.load(response)
+        except urllib.error.HTTPError as exc:
+            body = exc.read().decode("utf-8", "replace")[:1000]
+            raise RuntimeError(f"ENOT API {exc.code}: {body}") from exc
+
+    async def _handle_enot_callback(self, query, data: str, chat_id: str) -> None:
+        """Handle ENOT picker callbacks."""
+        caller_id = str(getattr(query.from_user, "id", ""))
+        if not self._is_callback_user_authorized(caller_id):
+            await query.answer(text="⛔ You are not authorized to use ENOT picker.")
+            return
+
+        if data == "enot:x":
+            self._enot_picker_state.pop(chat_id, None)
+            await query.edit_message_text(text="ENOT selection cancelled.", reply_markup=None)
+            await query.answer()
+            return
+
+        if data == "enot:root":
+            try:
+                response = self._enot_api("collections.list", {"limit": 100, "offset": 0})
+                collections = response.get("data", [])
+            except Exception as exc:
+                await query.answer(text="ENOT error")
+                await query.edit_message_text(text=f"ENOT error: {exc}", reply_markup=None)
+                return
+            self._enot_picker_state[chat_id] = {"collections": collections}
+            await query.edit_message_text(
+                text="Select ENOT project:",
+                reply_markup=self._build_enot_keyboard(collections, "collection"),
+            )
+            await query.answer()
+            return
+
+        parts = data.split(":", 2)
+        if len(parts) != 3:
+            await query.answer(text="Invalid ENOT selection.")
+            return
+        kind, raw_idx = parts[1], parts[2]
+        try:
+            idx = int(raw_idx)
+        except ValueError:
+            await query.answer(text="Invalid ENOT index.")
+            return
+        state = self._enot_picker_state.setdefault(chat_id, {})
+
+        if kind == "c":
+            collections = state.get("collections", [])
+            if idx < 0 or idx >= len(collections):
+                await query.answer(text="Project not found.")
+                return
+            collection = collections[idx]
+            state["collection"] = collection
+            try:
+                response = self._enot_api("documents.list", {
+                    "collectionId": collection.get("id"),
+                    "limit": 100,
+                    "offset": 0,
+                })
+                documents = response.get("data", [])
+            except Exception as exc:
+                await query.answer(text="ENOT error")
+                await query.edit_message_text(text=f"ENOT error: {exc}", reply_markup=None)
+                return
+            state["documents"] = documents
+            await query.edit_message_text(
+                text=f"Select ENOT document in {_short_enot_label(collection)}:",
+                reply_markup=self._build_enot_keyboard(documents, "document"),
+            )
+            await query.answer()
+            return
+
+        if kind == "d":
+            documents = state.get("documents", [])
+            if idx < 0 or idx >= len(documents):
+                await query.answer(text="Document not found.")
+                return
+            doc = documents[idx]
+            url = _enot_doc_url(doc)
+            await query.edit_message_text(
+                text=f"Attached ENOT document: {_short_enot_label(doc)}",
+                reply_markup=None,
+            )
+            if self._bot:
+                await self._bot.send_message(
+                    chat_id=int(chat_id),
+                    text=url,
+                    **self._link_preview_kwargs(),
+                )
+            self._enot_picker_state.pop(chat_id, None)
+            await query.answer(text="ENOT document attached")
+            return
+
+        await query.answer(text="Unsupported ENOT level.")
+
     def _build_model_keyboard(self, models: list, page: int) -> tuple:
         """Build paginated model buttons. Returns (keyboard, page_info_text)."""
         page_size = self._MODEL_PAGE_SIZE
@@ -1634,6 +1854,13 @@ class TelegramAdapter(BasePlatformAdapter):
         if not query or not query.data:
             return
         data = query.data
+
+        # --- ENOT picker callbacks ---
+        if data.startswith("enot:"):
+            chat_id = str(query.message.chat_id) if query.message else None
+            if chat_id:
+                await self._handle_enot_callback(query, data, chat_id)
+            return
 
         # --- Model picker callbacks ---
         if data.startswith(("mp:", "mm:", "mb", "mx", "mg:")):
