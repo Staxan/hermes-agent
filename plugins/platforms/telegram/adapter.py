@@ -3641,6 +3641,7 @@ class TelegramAdapter(BasePlatformAdapter):
                 effective_thread_id = thread_kwargs.get("message_thread_id")
 
                 msg = None
+                plugin_reply_markup = getattr(self, "_plugin_reply_markup", None)
                 for _send_attempt in range(3):
                     try:
                         # Try Markdown first, fall back to plain text if it fails
@@ -3653,6 +3654,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                 **thread_kwargs,
                                 **self._link_preview_kwargs(),
                                 **self._notification_kwargs(metadata),
+                                **({"reply_markup": plugin_reply_markup} if plugin_reply_markup is not None and i == 0 else {}),
                             )
                         except Exception as md_error:
                             # Markdown parsing failed, try plain text
@@ -3667,6 +3669,7 @@ class TelegramAdapter(BasePlatformAdapter):
                                     **thread_kwargs,
                                     **self._link_preview_kwargs(),
                                     **self._notification_kwargs(metadata),
+                                    **({"reply_markup": plugin_reply_markup} if plugin_reply_markup is not None and i == 0 else {}),
                                 )
                             else:
                                 raise
